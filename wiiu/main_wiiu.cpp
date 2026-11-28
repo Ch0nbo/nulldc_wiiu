@@ -12,6 +12,7 @@
 //   g_<name>=<int>    override any int preset from wii/main.cpp, e.g. g_dynarec_preset=0 for the interpreter
 //   sdlog=1           write the log to sd:/wiiu/nulldc/log.txt as well (once a second, at most 500 lines a second)
 //   sdlog_max_mb=<n>  where log.txt stops (default 16)
+//   crash_guard=0     don't stop a crashed game with the "The game crashed" page (see crash_guard_tick)
 // Output (stdout/stderr) goes to OSReport; the SD card gets one summary line per run in last_run.txt.
 // The emulator runs on the codegen core, where the SH4 JIT's code has to execute.
 #include <coreinit/codegen.h>
@@ -630,6 +631,11 @@ static void load_wiiu_cfg()
         }
         else if (!strcmp(key, "sdlog_max_mb") && atoi(value) > 0)
             log_max_bytes = (u32)atoi(value) << 20;   // where log.txt stops (default 16)
+        else if (!strcmp(key, "crash_guard"))
+        {
+            extern int wiiu_crash_guard;
+            wiiu_crash_guard = atoi(value);
+        }
         else
         {
             bool found = false;
@@ -699,6 +705,78 @@ void wiiu_emu_pause(bool pause)
 void wiiu_home_menu_start();
 void wiiu_home_menu_acquired();
 int wiiu_home_menu_tick();
+int wiiu_crash_menu(const char *why);   // home_menu_wiiu.cpp
+
+// ---- the crash guard (crash_guard=0 in wiiu.cfg turns it off) ----
+// A crashed game used to leave a frozen picture (or one sound looping) with nullDC still running, so it got switched
+// off at the power button, mid-write for the log and the saves. Once a second this looks for the two ways a game
+// has been seen to crash, and then opens a page with the ways out (main loop below):
+// - the game runs through memory it never touches when it works: unknown opcodes, unmapped reads (dc/mem, dc/sh4
+//   count them in g_guest_bad_access), over GUARD_BAD_PER_S a second for GUARD_SECONDS seconds in a row
+// - the game asks the Dreamcast for a system reset (SB_SFRES, after an error) after it has drawn, and draws nothing
+//   for GUARD_SECONDS * 2 seconds after: nullDC can't reset a running game, so its CPU only spins
+// - after the game has drawn, the CPU is outside main RAM's cached window (8c000000-8cffffff, where games and the
+//   BIOS's system calls run) and nothing is drawn, GUARD_STUCK_SECONDS samples in a row: Plasma Sword was found
+//   spinning at 0000011c (boot ROM) and 0c000008 that way
+int wiiu_crash_guard = 1;
+extern volatile unsigned g_guest_bad_access;   // dc/dc.cpp
+extern volatile bool g_guest_reset_requested;
+static const u32 GUARD_BAD_PER_S = 1000, GUARD_SECONDS = 3, GUARD_STUCK_SECONDS = 5;
+// seconds: the run's clock. A crashed game can hold this loop up for many seconds at a time (Star Gladiator 2 spent
+// 16 s in one DMA over unmapped addresses), so the rules count the seconds that passed, not the calls
+static const char *crash_guard_tick(u32 renders, u32 pc, int seconds)
+{
+    static bool fired;
+    static int last_seconds = -1;
+    static u32 bad_seen, bad_secs, reset_renders, reset_secs, stuck_renders, stuck_secs;
+    static bool reset_watch;
+    if (!wiiu_crash_guard || fired)
+        return nullptr;
+    const u32 passed = last_seconds < 0 || seconds <= last_seconds ? 1 : (u32)(seconds - last_seconds);
+    last_seconds = seconds;
+    const u32 bad = g_guest_bad_access, new_bad = bad - bad_seen;
+    bad_seen = bad;
+    bad_secs = new_bad >= GUARD_BAD_PER_S * passed ? bad_secs + passed : 0;
+    if (g_guest_reset_requested)
+    {
+        g_guest_reset_requested = false;
+        reset_watch = renders > 0;   // a reset before the game drew anything is the BIOS's own (Rez)
+        reset_renders = renders;
+        reset_secs = 0;
+    }
+    if (reset_watch)
+    {
+        if (renders != reset_renders)
+            reset_watch = false;   // drawing again: it recovered
+        else
+            reset_secs += passed;
+    }
+    const bool outside = ((pc >> 24) & 0xff) != 0x8c && ((pc >> 24) & 0xff) != 0xac;   // not main RAM (cached, uncached)
+    if (renders > 0 && outside && (stuck_secs == 0 || renders == stuck_renders))
+    {
+        if (!stuck_secs)
+            stuck_renders = renders;
+        stuck_secs += passed;
+    }
+    else
+        stuck_secs = 0;
+    const char *why = nullptr;
+    if (stuck_secs >= GUARD_STUCK_SECONDS)
+        why = "It stopped drawing and its CPU is stuck outside the game's code (an emulation bug).";
+    else if (bad_secs >= GUARD_SECONDS)
+        why = "It ran into memory a working game never touches (an emulation bug), so it can't go on.";
+    else if (reset_watch && reset_secs >= GUARD_SECONDS * 2)
+        why = "It asked the Dreamcast to restart after an error, which nullDC can't do mid-game.";
+    if (why)
+    {
+        fired = true;
+        printf("[guard] the game crashed: pc %08x, %u bad accesses in the last second, reset asked %d, stuck %u s; %s\n",
+               pc, new_bad, (int)reset_watch, stuck_secs, why);
+        void wiiu_log_flush();
+        wiiu_log_flush();
+    }
+    return why;
+}
 void wiiu_rumble_tick(uint32_t frame);   // rumble_wiiu.cpp
 void wiiu_overlay_tick();               // home_menu_wiiu.cpp: fast-forward and the labels
 void wiiu_rumble_stop();
@@ -995,8 +1073,15 @@ static int app_main()
             last_report = seconds;
             printf("[wiiu] t=%d vblanks %u renders %u ta lists %u (sq %u dma %u) pc %08x%s\n", seconds, wiiu_vblanks,
                    wiiu_renders, wiiu_ta_lists, wiiu_ta_sq_blocks, wiiu_ta_dma_blocks, (u32)next_pc, wiiu_fastmem_status());
+            if (const char *why = video && emu_running ? crash_guard_tick(wiiu_renders, (u32)next_pc, seconds) : nullptr)
+                if (const int a = wiiu_crash_menu(why))
+                {
+                    home_relaunch = a == 1 || a == 3 ? a : 0;   // as the HOME menu's choices, below
+                    exit_requested_by_core = true;
+                }
             if (seconds % 5 == 0)
                 wiiu_disc_stats();
+
         }
         if (!done && (!emu_running || exit_requested_by_core))
         {

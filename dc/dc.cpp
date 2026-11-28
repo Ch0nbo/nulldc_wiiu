@@ -270,8 +270,14 @@ bool SoftReset_DC()
  * zeroes RAM (only the non-manual path does), so unlike ResetDC() there is
  * no AICA-RAM-before-ARM7-reset ordering constraint here.
  */
+// the Wii U crash guard (wiiu/main_wiiu.cpp) watches these: accesses a running game never makes (bad opcodes,
+// unmapped memory), and a system reset asked for by the game, which nullDC can't carry out mid-game
+volatile unsigned g_guest_bad_access;
+volatile bool g_guest_reset_requested;
+
 void HollySoftReset()
 {
+	g_guest_reset_requested = true;
 	printf("Performing Holly soft reset (peripherals only, CPU keeps running)...\n");
 
 	plugins_Reset(true);
