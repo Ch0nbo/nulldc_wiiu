@@ -359,6 +359,15 @@ static void log_put(const char *text)
     if (n > 0)
         log_bytes += (u32)n;
 }
+static bool log_own_line(const std::string &line)
+{
+    static const char *const tags[] = { "[wiiu]", "[home]", "[guard]", "[save]", "[picker]", "[state]", "[FLASH]",
+                                        "[disc]", "[watch]", "[settings]", "[aica]", "[audio]", "[gx2]" };
+    for (const char *t : tags)
+        if (!line.compare(0, strlen(t), t))
+            return true;
+    return false;
+}
 static void log_line(const std::string &line)
 {
     OSReport("%s\n", line.c_str());
@@ -378,7 +387,9 @@ static void log_line(const std::string &line)
             log_left_out = 0;
         }
     }
-    if (++log_lines_this_second > LOG_LINES_PER_S)
+    // nullDC's own lines ("[wiiu]", "[home]", "[guard]", ...) always go in: the cap is for the emulated game's
+    // noise, and in a crash those lines tell what happened (a crash page's line was once left out)
+    if (++log_lines_this_second > LOG_LINES_PER_S && !log_own_line(line))
     {
         log_left_out++;
         return;
