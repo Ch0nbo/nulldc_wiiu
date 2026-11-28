@@ -326,8 +326,13 @@ bool wiiu_disc_ready(int track, u32 index, u32 count)
 // at exit, after wiiu_disc_quiesce
 void wiiu_disc_reader_stop()
 {
-    if (ready)
-        wiiu_join_thread(&reader, &wake, "disc reader");
+    if (ready && wiiu_join_thread(&reader, &wake, "disc reader"))
+        for (u32 i = 0; i < MAX_TRACKS; i++)
+            if (tracks[i].own)
+            {
+                fclose(tracks[i].own);   // the reader's own handles, now that it has stopped
+                tracks[i].own = nullptr;
+            }
 }
 
 OSThread *wiiu_disc_reader_thread() { return ready ? &reader : nullptr; }

@@ -349,6 +349,8 @@ static void stop_emulator(OSThread *thread)
     else
     {
         OSJoinThread(thread, nullptr);
+        void wiiu_disc_close_files();   // plugs/ImgReader/iso9660.cpp
+        wiiu_disc_close_files();        // first: the saves below need files of their own
         // keep BIOS settings (date, language, sound) and game flash data for the next run
         dc_flash_save_at_exit();
     }
