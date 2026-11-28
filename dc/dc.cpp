@@ -565,6 +565,29 @@ void LoadBiosFiles()
 	// Try to load saved flash first, fallback to default
 	s_flash_loaded = false;
 	char* flash_path = BuildFilePath(base_path, "dc_flash_wb.bin");
+	// the exit's save (dc_flash_save_at_exit) writes dc_flash_wb.tmp, removes the old file and renames: a power
+	// cut between the last two leaves only the .tmp, which is the newest flash, so it is put back
+	if (flash_path)
+	{
+		char* flash_tmp = BuildFilePath(base_path, "dc_flash_wb.tmp");
+		FILE* have = fopen(flash_path, "rb");
+		if (have)
+			fclose(have);
+		else if (flash_tmp)
+		{
+			FILE* t = fopen(flash_tmp, "rb");
+			long size = -1;
+			if (t)
+			{
+				fseek(t, 0, SEEK_END);
+				size = ftell(t);
+				fclose(t);
+			}
+			if (size == (long)FLASH_SIZE && rename(flash_tmp, flash_path) == 0)
+				printf("[FLASH] dc_flash_wb.bin was missing (power cut while saving?); put back from dc_flash_wb.tmp\n");
+		}
+		free(flash_tmp);
+	}
 	if (flash_path)
 	{
 		if (LoadFileToSh4Flashrom(flash_path))

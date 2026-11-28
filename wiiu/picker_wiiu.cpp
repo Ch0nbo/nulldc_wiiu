@@ -501,6 +501,7 @@ static int option_index(int i, const char *value)
 // a key=value file's value for key, or "" (gamecfg files; config.txt goes through picker_core)
 std::string wiiu_settings_get(const std::string &path, const char *key)
 {
+    safefile_recover(path.c_str(), ".new");
     FILE *f = fopen(path.c_str(), "r");
     if (!f)
         return "";
@@ -522,6 +523,7 @@ std::string wiiu_settings_get(const std::string &path, const char *key)
 bool wiiu_settings_set(const std::string &path, const char *key, const char *value)
 {
     std::vector<std::string> lines;
+    safefile_recover(path.c_str(), ".new");
     if (FILE *f = fopen(path.c_str(), "r"))
     {
         char line[256];
@@ -560,8 +562,7 @@ bool wiiu_settings_set(const std::string &path, const char *key, const char *val
     fclose(f);
     if (!ok)
         return false;
-    remove(path.c_str());
-    return rename(tmp.c_str(), path.c_str()) == 0;
+    return safefile_commit(tmp.c_str(), path.c_str()) == 0;
 }
 // config.txt (all games): through picker_core's own file, so the picker shows the same values
 std::string wiiu_config_path() { return settings_home + "config.txt"; }
