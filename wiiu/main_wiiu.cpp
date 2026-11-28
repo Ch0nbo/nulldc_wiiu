@@ -10,13 +10,15 @@
 //   exp_*             the speed switches the options page sets: exp_gx2_core and exp_aica_thread take a core
 //                     (0: the emulator's own, 1: core 0, 2: core 2), the others 0|1 (see README-WiiU.md)
 //   g_<name>=<int>    override any int preset from wii/main.cpp, e.g. g_dynarec_preset=0 for the interpreter
-//   sdlog=1           write the log to sd:/wiiu/nulldc/log.txt as well
+//   sdlog=1           write the log to sd:/wiiu/nulldc/log.txt as well (once a second, at most 500 lines a second)
+//   sdlog_max_mb=<n>  where log.txt stops (default 16)
 // Output (stdout/stderr) goes to OSReport; the SD card gets one summary line per run in last_run.txt.
 // The emulator runs on the codegen core, where the SH4 JIT's code has to execute.
 #include <coreinit/codegen.h>
 #include <coreinit/core.h>
 #include <coreinit/debug.h>
 #include <coreinit/exception.h>
+#include <coreinit/mutex.h>
 #include <coreinit/thread.h>
 #include <coreinit/time.h>
 #include <sys/iosupport.h>
@@ -137,6 +139,8 @@ static void print_crash()
         WLOG("[crash] fastmem refused a patch: reason %u at %08x insn %08x dar %08x", fm_reason, fm_pc, fm_insn, fm_dar);
 }
 
+void wiiu_log_flush();   // below, with the log
+
 // a second-by-second report from a thread on another core that waits on nothing the emulator or the GX2 thread
 // use, so it still speaks when either of them hangs: what the GX2 thread is doing and since when, and whether the
 // emulator moves (vblanks, renders, PC)
@@ -153,6 +157,7 @@ static int watchdog(int, const char **)
             print_crash();
             crash_printed = true;
         }
+        wiiu_log_flush();   // once a second, and right after a crash report
         const char *stage = (const char *)wiiu_gx2_stage;
         const u32 frames = wiiu_gx2_frames_done, vb = wiiu_vblanks;
         same = (frames == last_frames && stage == last_stage) ? same + 1 : 0;
@@ -320,9 +325,108 @@ static void marker(const char *where)
     OSReport("[nulldc] reached %s\n", where);
 }
 
+// log.txt (sdlog=1) is kept gentle on the SD card, because a frozen console gets switched off mid-write and every
+// write in flight then can cost the card lost clusters:
+// - written out once a second (the watchdog flushes too, so a freeze loses at most the last second), not per line
+// - at most LOG_LINES_PER_S lines a second: a crashed game logs thousands (bad opcodes, unmapped reads), which are
+//   left out with a count instead
+// - it stops at sdlog_max_mb (default 16)
+// The lock keeps lines whole when several threads print at once (it gives up after 20 ms rather than wait on a
+// thread that stopped holding it).
+static OSMutex log_lock;
+static bool log_lock_ready;
+static u32 log_bytes, log_max_bytes = 16u << 20;
+static bool log_full;
+static OSTime log_flushed, log_second;
+static u32 log_lines_this_second, log_left_out;
+static const u32 LOG_LINES_PER_S = 500;
+static volatile bool log_each_line;   // quitting: every line goes to the card at once (the last ones tell why a quit hangs)
+static bool log_lock_take()
+{
+    if (!log_lock_ready)
+        return false;
+    for (int i = 0; i < 200; i++)
+    {
+        if (OSTryLockMutex(&log_lock))
+            return true;
+        OSSleepTicks(OSMicrosecondsToTicks(100));
+    }
+    return false;
+}
+static void log_put(const char *text)
+{
+    const int n = fprintf(log_file, "%llu %s\n", (unsigned long long)OSTicksToMilliseconds(OSGetSystemTime()), text);
+    if (n > 0)
+        log_bytes += (u32)n;
+}
+static void log_line(const std::string &line)
+{
+    OSReport("%s\n", line.c_str());
+    if (!log_file || log_full)
+        return;
+    const OSTime now = OSGetSystemTime();
+    if (now - log_second >= (OSTime)OSSecondsToTicks(1))
+    {
+        log_second = now;
+        log_lines_this_second = 0;
+        if (log_left_out)
+        {
+            char note[96];
+            snprintf(note, sizeof(note), "[log] %u lines left out (more than %u a second)", log_left_out,
+                     LOG_LINES_PER_S);
+            log_put(note);
+            log_left_out = 0;
+        }
+    }
+    if (++log_lines_this_second > LOG_LINES_PER_S)
+    {
+        log_left_out++;
+        return;
+    }
+    log_put(line.c_str());
+    if (log_bytes >= log_max_bytes)
+    {
+        log_put("[log] log.txt is full (sdlog_max_mb); nothing more is written this run");
+        fflush(log_file);
+        log_full = true;
+        return;
+    }
+    if (log_each_line || now - log_flushed >= (OSTime)OSSecondsToTicks(1))
+    {
+        log_flushed = now;
+        fflush(log_file);
+    }
+}
+// at exit: no thread writes to the file once it is closed
+static void log_close()
+{
+    const bool locked = log_lock_take();
+    if (log_file)
+    {
+        if (log_left_out)
+            fprintf(log_file, "[log] %u lines left out (more than %u a second)\n", log_left_out, LOG_LINES_PER_S);
+        fclose(log_file);
+    }
+    log_file = nullptr;
+    if (locked)
+        OSUnlockMutex(&log_lock);
+}
+// the watchdog, once a second, and the exit
+void wiiu_log_flush()
+{
+    if (!log_lock_take())
+        return;   // busy: the writer flushes once a second anyway
+    if (log_file)   // checked under the lock: the exit may have just closed it
+    {
+        fflush(log_file);
+        log_flushed = OSGetSystemTime();
+    }
+    OSUnlockMutex(&log_lock);
+}
 static ssize_t log_write(struct _reent *reent, void *fd, const char *ptr, size_t len)
 {
     static std::string line;
+    const bool locked = log_lock_take();
     for (size_t i = 0; i < len; i++)
     {
         if (ptr[i] != '\n')
@@ -330,14 +434,11 @@ static ssize_t log_write(struct _reent *reent, void *fd, const char *ptr, size_t
             line += ptr[i];
             continue;
         }
-        OSReport("%s\n", line.c_str());
-        if (log_file)
-        {
-            fprintf(log_file, "%llu %s\n", (unsigned long long)OSTicksToMilliseconds(OSGetSystemTime()), line.c_str());
-            fflush(log_file);
-        }
+        log_line(line);
         line.clear();
     }
+    if (locked)
+        OSUnlockMutex(&log_lock);
     return len;
 }
 
@@ -508,7 +609,16 @@ static void load_wiiu_cfg()
         else if (!strcmp(key, "exp_ps_ftrv"))
             g_exp_ps_ftrv = atoi(value);
         else if (!strcmp(key, "sdlog") && atoi(value))
-            log_file = fopen(NULLDC_HOME "log.txt", "w");   // full log on the SD card too (many small writes)
+        {
+            if (!log_lock_ready)
+            {
+                OSInitMutex(&log_lock);
+                log_lock_ready = true;
+            }
+            log_file = fopen(NULLDC_HOME "log.txt", "w");   // full log on the SD card too (see log_line)
+        }
+        else if (!strcmp(key, "sdlog_max_mb") && atoi(value) > 0)
+            log_max_bytes = (u32)atoi(value) << 20;   // where log.txt stops (default 16)
         else
         {
             bool found = false;
@@ -687,6 +797,7 @@ int main(int argc, char **argv)
         while (WHBProcIsRunning())
             OSSleepTicks(OSMillisecondsToTicks(10));
         proc_running = false;
+        log_each_line = true;
         printf("[wiiu] exit: ProcUI says exit\n");
         // no OSJoinThread: if the GX2 thread doesn't finish, leave after 3 s anyway rather than stay stuck on the way
         // back to the menu
@@ -879,6 +990,7 @@ static int app_main()
         if (!done && (!emu_running || exit_requested_by_core))
         {
             done = true;
+            log_each_line = true;
             write_summary(seconds);
             stop_emulator(&thread);
             request_exit();
@@ -893,8 +1005,7 @@ static int app_main()
     printf("[wiiu] exit: audio down\n");
     wiiu_gx2_shutdown();
     printf("[wiiu] exit: graphics down\n");
-    if (log_file)
-        fclose(log_file);
+    log_close();
     app_done = true;
     if (!wiiu_exp_gx2_core)
         WHBProcShutdown();
