@@ -6,6 +6,7 @@
 //   picker=0          boot the BIOS (the Dreamcast menu) when no file= is given, instead of showing the game picker
 //   fastmem=0|1       fast memory access, overriding the options page
 //   rt_width=<n>      the 3D render target's width, 4:3 (default 960; 640 is the Dreamcast's own)
+//   disc_files=<n>    GDI track files open at once (default 8; 0: every track kept open, as before)
 //   audio_buffer=<ms> the sound queue's target, overriding the options page
 //   exp_*             the speed switches the options page sets: exp_gx2_core and exp_aica_thread take a core
 //                     (0: the emulator's own, 1: core 0, 2: core 2), the others 0|1 (see README-WiiU.md)
@@ -484,6 +485,8 @@ static void load_wiiu_cfg()
             { extern int g_exp_sq_ram; g_exp_sq_ram = atoi(value); }   // J1b: store-queue blocks to RAM copied by the JIT, no C call
         else if (!strcmp(key, "entry_cold"))
             { extern int g_exp_entry_cold; g_exp_entry_cold = atoi(value); }   // entry_cold: block entry check falls through, update path cold
+        else if (!strcmp(key, "disc_files"))
+            { extern int g_disc_files; g_disc_files = atoi(value); }   // GDI track files open at once (iso9660.cpp); 0: all
         else if (!strcmp(key, "fastmem"))
             fastmem = atoi(value) != 0;
         else if (!strcmp(key, "rt_width"))

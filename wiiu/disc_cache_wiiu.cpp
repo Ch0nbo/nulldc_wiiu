@@ -13,12 +13,15 @@
 #include "types.h"
 
 
+extern int g_disc_files;              // plugs/ImgReader/iso9660.cpp: track files open at once (disc_files)
+FILE *iso_track_file(int track);      // plugs/ImgReader/iso9660.cpp: the emulator's handle, opened if needed
 volatile int wiiu_disc_reader_state;   // exit-hang diagnosis: 0 waiting for work, 1 opening a track, 2 reading
 int wiiu_disc_ctx;   // who is reading (dc/gdrom/gdromv3.cpp sets it): 0 DMA, 1 PIO, 2 CD audio; for the miss counts
 
 namespace
 {
 const u32 CHUNK = 64, SLOTS = 32, MAX_SS = 2352, MAX_TRACKS = 101, QUEUE = 16;
+const u32 READER_FILES = 4;   // the reader's own open track files when disc_files limits the emulator's (iso9660.cpp)
 enum { EMPTY, LOADING, READY };
 
 struct Slot
@@ -33,6 +36,7 @@ struct Track
 {
     char path[512];
     FILE *own;   // the reader thread's handle, opened when it first needs it
+    u32 own_used;   // when the reader last used it, for closing the least recently used one
     u32 ss;
     s32 offset;
 };
@@ -40,6 +44,7 @@ struct Track
 Slot slots[SLOTS];
 Track tracks[MAX_TRACKS];
 u32 use_clock;
+u32 own_clock;
 u32 disc_gen;   // bumped for each new disc: a chunk still loading for the old one is never found for the new
 OSFastMutex lock;
 bool ready;
@@ -164,7 +169,28 @@ int reader_main(int, const char **)
             Track &t = tracks[r.track];
             wiiu_disc_reader_state = 1;
             if (!t.own)
+            {
+                // a GDI with many tracks (CD audio) would leave one open file per track read; keep a few
+                if (g_disc_files > 0)
+                {
+                    u32 open = 0;
+                    Track *lru = nullptr;
+                    for (u32 i = 0; i < MAX_TRACKS; i++)
+                        if (tracks[i].own)
+                        {
+                            open++;
+                            if (!lru || tracks[i].own_used < lru->own_used)
+                                lru = &tracks[i];
+                        }
+                    if (open >= READER_FILES && lru)
+                    {
+                        fclose(lru->own);
+                        lru->own = nullptr;
+                    }
+                }
                 t.own = fopen(t.path, "rb");
+            }
+            t.own_used = ++own_clock;   // the reader thread's alone, so no lock
             wiiu_disc_reader_state = 2;
             load(slots[s], t.own);
             wiiu_disc_reader_state = 0;
@@ -230,8 +256,8 @@ void wiiu_disc_cache_track(int track, const char *path, u32 ss, s32 offset)
 }
 
 // the raw sector index-th of the track into out (its sector size); false: read it the old way.
-// f is the emulator's own handle for the track, used on a miss.
-bool wiiu_disc_read(int track, u32 index, u8 *out, FILE *f)
+// A miss reads through the emulator's own handle for the track (iso_track_file).
+bool wiiu_disc_read(int track, u32 index, u8 *out)
 {
     if (!ready || track < 0 || track >= (int)MAX_TRACKS || !tracks[track].ss || tracks[track].offset < 0)
         return false;
@@ -248,7 +274,7 @@ bool wiiu_disc_read(int track, u32 index, u8 *out, FILE *f)
                 return false;
             stat_misses++;
             stat_miss_by[wiiu_disc_ctx < 3 ? wiiu_disc_ctx : 0]++;
-            load(slots[s], f);
+            load(slots[s], iso_track_file(track));
             OSFastMutex_Lock(&lock);
         }
         if (slots[s].state == LOADING)

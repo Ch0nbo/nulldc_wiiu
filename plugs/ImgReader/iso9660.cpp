@@ -1,6 +1,7 @@
 #include "iso9660.h"
 #include <unistd.h> // For usleep
 #include <stdlib.h> // malloc, for the DISC BULK READ staging buffer
+#include <errno.h>
 
 // This is defined in main.cpp
 extern "C" int get_debug_loop();
@@ -23,9 +24,28 @@ FILE* f_2=0;
 
 
 u8 isotemshit[5000];
+
+// Track files open at once (disc_files in wiiu.cfg on the Wii U). A GDI can have
+// 99 tracks (Plasma Sword has 66, most of them CD audio), and with every one held
+// open the Wii U ran out of files: the BIOS, the flash and the exit's saves then
+// failed to open. With a limit, a track's file is opened when the track is read
+// and the least recently read one is closed to make room. 0: every track's file
+// is opened at load and kept, as before.
+#ifdef __WIIU__
+int g_disc_files = 8;
+#else
+int g_disc_files = 0;
+#endif
+
+struct file_TrackInfo;
+static FILE* iso_file(file_TrackInfo* t);
+
 struct file_TrackInfo
 {
-	FILE* f;
+	FILE* f;        // open now (with a limit, only while it is among the most recently read)
+	bool present;   // the track has a file and it opened at load
+	u32 used;       // when it was last read, for closing the least recently read
+	char path[512];
 	u32 FAD;
 	u32 SectorSize;
 	u32 ctrl;
@@ -35,6 +55,7 @@ struct file_TrackInfo
 	{
 		if (sector>=FAD)
 		{
+			FILE* f=iso_file(this);
 			if (SectorSize==0 || f==0)
 				printf("Read from missing sector %d\n",sector);
 			else
@@ -70,6 +91,53 @@ file_TrackInfo iso_tracks[101];
 TocInfo gdi_toc;
 SessionInfo gdi_ses;
 u32 iso_tc=0;
+static u32 iso_open_count, iso_use_clock;
+
+// the track's file, opened if needed; with a limit, the least recently read open one is closed first
+static FILE* iso_file(file_TrackInfo* t)
+{
+	if (!t->present)
+		return 0;
+	t->used=++iso_use_clock;
+	if (t->f)
+		return t->f;
+	if (g_disc_files>0 && iso_open_count>=(u32)g_disc_files)
+	{
+		file_TrackInfo* lru=0;
+		for (u32 i=0;i<iso_tc;i++)
+			if (iso_tracks[i].f && &iso_tracks[i]!=t && (!lru || iso_tracks[i].used<lru->used))
+				lru=&iso_tracks[i];
+		if (lru)
+		{
+			fclose(lru->f);
+			lru->f=0;
+			iso_open_count--;
+		}
+	}
+	t->f=fopen(t->path,"rb");
+	if (t->f)
+		iso_open_count++;
+	else
+		printf("[disc] can't open %s (errno %d)\n",t->path,errno);
+	return t->f;
+}
+
+FILE* iso_track_file(int track)
+{
+	return track>=0 && track<(int)iso_tc ? iso_file(&iso_tracks[track]) : 0;
+}
+
+static void iso_close_all()
+{
+	for (u32 i=0;i<101;i++)
+	{
+		if (iso_tracks[i].f)
+			fclose(iso_tracks[i].f);
+		iso_tracks[i].f=0;
+		iso_tracks[i].present=false;
+	}
+	iso_open_count=0;
+}
 
 void iso_ReadSSect(u8* p_out,u32 sector,u32 secsz)
 {
@@ -83,7 +151,7 @@ void iso_ReadSSect(u8* p_out,u32 sector,u32 secsz)
 #ifdef __WIIU__
 // the read-ahead chunk cache (wiiu/disc_cache_wiiu.cpp)
 void wiiu_disc_cache_track(int track, const char *path, u32 ss, s32 offset);
-bool wiiu_disc_read(int track, u32 index, u8 *out, FILE *f);
+bool wiiu_disc_read(int track, u32 index, u8 *out);
 
 bool wiiu_disc_ready(int track, u32 index, u32 count);
 
@@ -96,7 +164,7 @@ bool wiiu_disc_sectors_ready(u32 StartSector, u32 count)
 	s32 i = (s32)iso_tc - 1;
 	while (i >= 0 && iso_tracks[i].FAD > StartSector)
 		i--;
-	if (i < 0 || !iso_tracks[i].f || !iso_tracks[i].SectorSize)
+	if (i < 0 || !iso_tracks[i].present || !iso_tracks[i].SectorSize)
 		return true;
 	return wiiu_disc_ready(i, StartSector - iso_tracks[i].FAD, count);
 }
@@ -108,8 +176,8 @@ static void wiiu_read_sector(u8 *buff, u32 sector, u32 secsz)
 	while (i >= 0 && iso_tracks[i].FAD > sector)
 		i--;
 	static u8 raw[2352];
-	if (i < 0 || !iso_tracks[i].f || !iso_tracks[i].SectorSize ||
-	    !wiiu_disc_read(i, sector - iso_tracks[i].FAD, raw, iso_tracks[i].f))
+	if (i < 0 || !iso_tracks[i].present || !iso_tracks[i].SectorSize ||
+	    !wiiu_disc_read(i, sector - iso_tracks[i].FAD, raw))
 	{
 		iso_ReadSSect(buff, sector, secsz);
 		return;
@@ -174,7 +242,7 @@ static u32 iso_ReadRun(u8 *buff, u32 StartSector, u32 SectorCount, u32 secsz)
 	{ g_dc_fb_notrk++; return 0; }
 
 	file_TrackInfo *tr = &iso_tracks[ti];
-	if (tr->f == 0 || tr->SectorSize == 0 || tr->SectorSize > ISO_BULK_MAX_SSZ)
+	if (!tr->present || tr->SectorSize == 0 || tr->SectorSize > ISO_BULK_MAX_SSZ)
 	{ g_dc_fb_notrk++; return 0; }
 
 	// The run may not cross into a later track (see the header comment).
@@ -202,8 +270,11 @@ static u32 iso_ReadRun(u8 *buff, u32 StartSector, u32 SectorCount, u32 secsz)
 		if (iso_bulk_buf == 0) { iso_bulk_nomem = true; g_dc_fb_nomem++; return 0; }
 	}
 
-	fseek(tr->f, off2, SEEK_SET);
-	if (fread(iso_bulk_buf, tr->SectorSize, run, tr->f) != run)
+	FILE *tf = iso_file(tr);
+	if (tf == 0)
+	{ g_dc_fb_notrk++; return 0; }
+	fseek(tf, off2, SEEK_SET);
+	if (fread(iso_bulk_buf, tr->SectorSize, run, tf) != run)
 	{ g_dc_fb_short++; return 0; }  // short read: slow path behaves as before
 
 	for (u32 k = 0; k < run; k++)
@@ -309,6 +380,7 @@ bool load_gdi(char* file_)
 {
 	char file[512];
 	strcpy(file,file_);
+	iso_close_all();   // a disc swap: the old disc's files
 	memset(&gdi_toc,0xFFFFFFFF,sizeof(gdi_toc));
 	memset(&gdi_ses,0xFFFFFFFF,sizeof(gdi_ses));
 	FILE* t=fopen(file,"rb");
@@ -337,6 +409,7 @@ bool load_gdi(char* file_)
 	char* pathptr=&path[len];
 	u32 TRACK=0,FADS=0,CTRL=0,SSIZE=0;
 	s32 OFFSET=0;
+	u32 with_file=0,found=0;
 	for (u32 i=0;i<iso_tc;i++)
 	{
 
@@ -363,12 +436,31 @@ bool load_gdi(char* file_)
 		fscanf(t,"%d\r\n",&OFFSET);
 		printf("file %s[%d] : FAD:%d,CTRL : %d, SSIZE :%d,OFFSET:%d\n",temp,TRACK,FADS,CTRL,SSIZE,OFFSET);
 
+		iso_tracks[i].f=0;
+		iso_tracks[i].present=false;
+		iso_tracks[i].path[0]=0;
 		if (SSIZE!=0)
 		{
 			strcpy(pathptr,temp);
-			iso_tracks[i].f=fopen(path,"rb");
+			snprintf(iso_tracks[i].path,sizeof(iso_tracks[i].path),"%s",path);
+			with_file++;
+			FILE* tf=fopen(path,"rb");
+			if (tf)
+			{
+				found++;
+				iso_tracks[i].present=true;
+				if (g_disc_files>0)
+					fclose(tf);   // opened again when the track is read
+				else
+				{
+					iso_tracks[i].f=tf;
+					iso_open_count++;
+				}
+			}
+			else
+				printf("[disc] track %d: can't open %s (errno %d)\n",TRACK,path,errno);
 #ifdef __WIIU__
-			if (iso_tracks[i].f)
+			if (iso_tracks[i].present)
 				wiiu_disc_cache_track(i, path, SSIZE, OFFSET);
 #endif
 		}
@@ -385,14 +477,19 @@ bool load_gdi(char* file_)
 
 
 	gdi_toc.LastTrack=iso_tc;
+	if (g_disc_files>0)
+		printf("GDI : %u of %u track files found; opened when read, up to %d at a time (disc_files)\n",found,with_file,g_disc_files);
+	else
+		printf("GDI : %u of %u track files open, all kept open (disc_files=0)\n",found,with_file);
 
 	// TOC_FIX (Flycast gdi.cpp): track 2's end from its file size, for the
 	// single-density lead-out. Measured whatever the preset; only read with it on.
 	gdi_sd_leadout = 13085;
-	if (iso_tc >= 2 && iso_tracks[1].f && iso_tracks[1].SectorSize)
+	FILE *t2 = iso_tc >= 2 && iso_tracks[1].SectorSize ? iso_file(&iso_tracks[1]) : 0;
+	if (t2)
 	{
-		fseek(iso_tracks[1].f, 0, SEEK_END);
-		const long fsz = ftell(iso_tracks[1].f);
+		fseek(t2, 0, SEEK_END);
+		const long fsz = ftell(t2);
 		if (fsz > (long)iso_tracks[1].offset)
 			gdi_sd_leadout = gdi_toc.tracks[1].FAD +
 			                 (u32)(fsz - iso_tracks[1].offset) / iso_tracks[1].SectorSize;
@@ -431,5 +528,6 @@ bool iso_init(char* file)
 
 void iso_term()
 {
+	iso_close_all();
 }
 
